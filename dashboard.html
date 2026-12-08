@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fraud review dashboard</title>
+<style>
+  :root { color-scheme: dark; --bg:#101827; --panel:#192437; --line:#35445b; --text:#f7f9fc; --muted:#b4c2d7; --teal:#68e7cb; --amber:#ffc47e; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,sans-serif; }
+  main { max-width:1400px; margin:auto; padding:clamp(18px,4vw,54px); }
+  h1 { font-size:clamp(2rem,5vw,3.3rem); margin:0; letter-spacing:-.045em; }
+  h2 { margin:0; font-size:1.15rem; }
+  p { color:var(--muted); margin:.35rem 0 1rem; }
+  .controls { display:flex; flex-wrap:wrap; gap:12px; align-items:end; }
+  label { display:grid; gap:4px; color:var(--muted); }
+  select,input,button { min-height:40px; max-width:100%; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:7px; padding:6px 10px; font:inherit; }
+  input { width:140px; }
+  button { cursor:pointer; }
+  button:disabled { cursor:default; opacity:.55; }
+  :focus-visible { outline:2px solid var(--teal); outline-offset:2px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin:20px 0; }
+  .card,section { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px; }
+  .card strong { display:block; color:var(--teal); font-size:1.65rem; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin:0 0 16px; }
+  .grid section { min-width:0; }
+  @media(max-width:960px) { .grid { grid-template-columns:1fr; } }
+  .table { overflow-x:auto; margin:10px 0; }
+  table { border-collapse:collapse; width:100%; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  th,td { text-align:left; padding:9px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-size:.85rem; }
+  .selected td:first-child,.fraud { color:var(--teal); }
+  .bars { display:flex; align-items:end; gap:3px; height:145px; padding-top:8px; border-bottom:1px solid var(--line); }
+  .bar { flex:1; display:flex; flex-direction:column; justify-content:end; height:100%; }
+  .caught { display:block; background:var(--teal); }
+  .false { display:block; background:var(--amber); }
+  .axis,.legend { display:flex; justify-content:space-between; gap:8px; color:var(--muted); font-size:.85rem; }
+  .legend { justify-content:start; flex-wrap:wrap; }
+  .legend span::before { content:""; display:inline-block; width:10px; height:10px; margin-right:6px; background:var(--teal); }
+  .legend span+span::before { background:var(--amber); }
+  #export { background:var(--teal); color:#122637; font-weight:650; }
+  [hidden] { display:none !important; }
+</style>
+<main>
+  <h1>Fraud review dashboard</h1>
+  <p id="context">Run fraud_detection.py to build this dashboard from your dataset.</p>
+  <div id="dashboard" hidden>
+    <div class="controls">
+      <label>Detector <select id="model"></select></label>
+      <label>Validation false-alert target <select id="rate"></select></label>
+    </div>
+    <div id="metrics" class="cards"></div>
+    <div class="grid">
+      <section>
+        <h2>Alerts over time</h2>
+        <p id="trend-summary"></p>
+        <div id="trend" class="bars" aria-hidden="true"></div>
+        <div class="axis"><span id="time-start"></span><span id="time-end"></span></div>
+        <div class="legend"><span>Fraud caught</span><span>False alerts</span></div>
+      </section>
+      <section>
+        <h2>Detector comparison</h2>
+        <p>All detectors use the selected validation target.</p>
+        <div class="table"><table>
+          <thead><tr><th scope="col">Detector</th><th scope="col">Avg. precision</th><th scope="col">ROC AUC</th><th scope="col">Recall</th><th scope="col">False alerts</th></tr></thead>
+          <tbody id="comparison"></tbody>
+        </table></div>
+      </section>
+    </div>
+    <section>
+      <h2>Alert queue</h2>
+      <p id="threshold"></p>
+      <div class="controls">
+        <label>CSV row ID <input id="search" type="search" inputmode="numeric" placeholder="Search rows"></label>
+        <label>Minimum amount <input id="amount" type="number" step="any" placeholder="Any amount"></label>
+        <label>Actual class <select id="filter"><option value="all">All alerts</option><option value="1">Confirmed fraud</option><option value="0">False alerts</option></select></label>
+        <label>Sort by <select id="sort"><option value="score">Highest score</option><option value="amount">Highest amount</option><option value="time">Latest transaction</option></select></label>
+        <button id="export">Export filtered CSV</button>
+      </div>
+      <div class="table"><table>
+        <thead><tr><th scope="col">CSV row ID</th><th scope="col">Elapsed time</th><th scope="col">Amount</th><th scope="col">Score</th><th scope="col">Actual class</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table></div>
+      <div class="controls">
+        <button id="prev">Previous</button><button id="next">Next</button>
+        <span id="page" aria-live="polite"></span>
+      </div>
+    </section>
+  </div>
+</main>
+<script>
+  const data = /* RESULTS */ null;
+  const byId = id => document.getElementById(id);
+  const number = value => value.toLocaleString();
+  const percent = (value, digits = 1) => (100 * value).toFixed(digits) + '%';
+  const hours = seconds => (seconds / 3600).toFixed(1) + ' h';
+  const names = data ? Object.keys(data.summary.models) : [];
+  let page = 0;
+  let activeAlerts = [];
+  let filtered = [];
+  const pageSize = 20;
+
+  function addRow(body, values) {
+    const row = body.insertRow();
+    for (const value of values) row.insertCell().textContent = value;
+    return row;
+  }
+
+  function assess(name, rateIndex) {
+    const cutoff = data.thresholds[name][rateIndex];
+    const alerts = [];
+    let caught = 0;
+    data.scores[name].forEach((score, index) => {
+      if (score <= cutoff) return;
+      const [id, time, amount, label] = data.transactions[index];
+      alerts.push({id, time, amount, label, score});
+      caught += label;
+    });
+    return {alerts, caught, cutoff, falseAlerts: alerts.length - caught};
+  }
+
+  function renderTrend(alerts) {
+    const bins = Array.from({length:24}, () => [0, 0]);
+    const span = maxTime - minTime || 1;
+    for (const item of alerts) {
+      const index = Math.min(bins.length - 1, Math.floor((item.time - minTime) / span * bins.length));
+      bins[index][item.label]++;
+    }
+    const peak = Math.max(0, ...bins.map(([falseCount, caught]) => falseCount + caught));
+    byId('trend-summary').textContent = peak ? 'Peak of ' + number(peak) + ' alerts per ' +
+      (span / bins.length / 3600).toFixed(2) + '-hour interval.' : 'No alerts at this target.';
+    byId('trend').replaceChildren(...bins.map(([falseCount, caught], index) => {
+      const bar = document.createElement('div');
+      bar.className = 'bar';
+      const start = minTime + span * index / bins.length;
+      const end = minTime + span * (index + 1) / bins.length;
+      bar.title = hours(start) + '–' + hours(end) + ' · ' + caught + ' caught · ' + falseCount + ' false alerts';
+      for (const [kind, count] of [['caught', caught], ['false', falseCount]]) {
+        const segment = document.createElement('span');
+        segment.className = kind;
+        segment.style.height = (100 * count / (peak || 1)) + '%';
+        bar.append(segment);
+      }
+      return bar;
+    }));
+  }
+
+  function renderOverview() {
+    const model = byId('model').value;
+    const index = Number(byId('rate').value);
+    const results = Object.fromEntries(names.map(name => [name, assess(name, index)]));
+    const current = results[model];
+    activeAlerts = current.alerts;
+    const actualFraud = data.summary.test_fraud;
+    const actualLegitimate = data.summary.test_transactions - actualFraud;
+    const cards = [
+      ['Alerts', number(activeAlerts.length)], ['Fraud caught', number(current.caught) + ' / ' + number(actualFraud)],
+      ['Precision', percent(activeAlerts.length ? current.caught / activeAlerts.length : 0)],
+      ['Recall', percent(current.caught / actualFraud)], ['Test false-alert rate', percent(current.falseAlerts / actualLegitimate, 2)]
+    ];
+    byId('metrics').replaceChildren(...cards.map(([label, value]) => {
+      const card = document.createElement('div');
+      card.className = 'card';
+      const strong = document.createElement('strong');
+      strong.textContent = value;
+      card.append(strong, label);
+      return card;
+    }));
+    const comparison = byId('comparison');
+    comparison.replaceChildren();
+    for (const name of names) {
+      const baseline = data.summary.models[name];
+      const result = results[name];
+      const row = addRow(comparison, [name, baseline.average_precision.toFixed(3), baseline.roc_auc.toFixed(3),
+        percent(result.caught / actualFraud), number(result.falseAlerts)]);
+      row.classList.toggle('selected', name === model);
+    }
+    byId('threshold').textContent = 'Showing transactions with a ' + model + ' score above ' + current.cutoff.toPrecision(6) + '.';
+    renderTrend(activeAlerts);
+    refreshQueue();
+  }
+
+  function refreshQueue() {
+    page = 0;
+    const search = byId('search').value.trim();
+    const minimum = byId('amount').valueAsNumber;
+    const actual = byId('filter').value;
+    const sort = byId('sort').value;
+    filtered = activeAlerts.filter(item =>
+      String(item.id).includes(search) && (Number.isNaN(minimum) || item.amount >= minimum) &&
+      (actual === 'all' || item.label === Number(actual)));
+    filtered.sort((a, b) => b[sort] - a[sort] || a.id - b.id);
+    renderQueue();
+  }
+
+  function renderQueue() {
+    const start = page * pageSize;
+    const end = Math.min(filtered.length, start + pageSize);
+    const rows = byId('rows');
+    rows.replaceChildren();
+    for (const item of filtered.slice(start, end)) {
+      const row = addRow(rows, [item.id, hours(item.time), item.amount.toFixed(2),
+        item.score.toPrecision(6), item.label ? 'Fraud' : 'Legitimate']);
+      row.lastElementChild.classList.toggle('fraud', Boolean(item.label));
+    }
+    byId('prev').disabled = page === 0;
+    byId('next').disabled = end >= filtered.length;
+    byId('export').disabled = !filtered.length;
+    byId('page').textContent = filtered.length ? (start + 1) + '–' + end + ' of ' + number(filtered.length) : 'No matching alerts';
+  }
+
+  function exportQueue() {
+    const model = byId('model').value;
+    const index = Number(byId('rate').value);
+    const csv = ['row_id,time_seconds,amount,actual_class,model,anomaly_score,threshold,validation_false_alert_target'];
+    for (const item of filtered) {
+      csv.push([item.id, item.time, item.amount, item.label, model, item.score,
+        data.thresholds[model][index], data.rates[index]].join(','));
+    }
+    const url = URL.createObjectURL(new Blob([csv.join('\r\n') + '\r\n'], {type:'text/csv'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'filtered-fraud-alerts.csv';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  let minTime = Infinity;
+  let maxTime = -Infinity;
+  if (data) {
+    for (const [, time] of data.transactions) {
+      minTime = Math.min(minTime, time);
+      maxTime = Math.max(maxTime, time);
+    }
+    byId('time-start').textContent = hours(minTime);
+    byId('time-end').textContent = hours(maxTime);
+    byId('context').textContent = number(data.summary.test_transactions) + ' held-out transactions · ' +
+      number(data.summary.test_fraud) + ' confirmed fraud';
+    byId('dashboard').hidden = false;
+    for (const name of names) byId('model').add(new Option(name, name));
+    data.rates.forEach((rate, index) => byId('rate').add(new Option(percent(rate, 3).replace(/\.?0+%$/, '%'), index)));
+    byId('rate').value = data.rates.indexOf(data.summary.target_false_alert_rate);
+    for (const id of ['model', 'rate']) byId(id).addEventListener('change', renderOverview);
+    for (const id of ['search', 'amount', 'filter', 'sort']) byId(id).addEventListener('input', refreshQueue);
+    byId('prev').addEventListener('click', () => { page--; renderQueue(); });
+    byId('next').addEventListener('click', () => { page++; renderQueue(); });
+    byId('export').addEventListener('click', exportQueue);
+    renderOverview();
+  }
+</script>
+</html>
